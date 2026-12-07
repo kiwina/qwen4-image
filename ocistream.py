@@ -66,10 +66,11 @@ class Registry:
     def req(self, method, path, data=None, headers=None, push=False, ok=(200, 201, 202, 204), stream=False):
         url = path if path.startswith("http") else f"https://{self.host}/v2/{self.name}/{path}"
         for attempt in range(6):
-            h = dict(headers or {})
+            r = urllib.request.Request(url, data=data, headers=dict(headers or {}), method=method)
             if self.token and urllib.parse.urlparse(url).hostname == self.host:
-                h["Authorization"] = f"Bearer {self.token}"
-            r = urllib.request.Request(url, data=data, headers=h, method=method)
+                # unredirected: urllib must not forward the registry token when a blob GET redirects to S3/CDN
+                # (S3 rejects a signed URL that also carries an Authorization header)
+                r.add_unredirected_header("Authorization", f"Bearer {self.token}")
             try:
                 resp = urllib.request.urlopen(r, timeout=300)
             except urllib.error.HTTPError as e:
