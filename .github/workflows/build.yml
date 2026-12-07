@@ -1,0 +1,119 @@
+# Build ghcr.io/<owner>/qwen4-image:<quant>-<base tag> = Vast's llama.cpp image + the Qwen4 GGUF baked in.
+# Started by hand (Actions -> "Build Qwen4 images" -> Run workflow).
+#
+# Nothing large touches a runner's disk: each GGUF file is streamed from Hugging Face straight into one registry layer
+# (tagged file-<sha16>, sha256 checked against Hugging Face), one runner per file, in parallel. A file already in the
+# registry is skipped, so the 11.5 GB file both quants share is uploaded once, and a new base only re-runs the
+# seconds-long stitch (base layers + file layers + a small llama.sh patch layer).
+name: Build Qwen4 images
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Base image (Vast llama.cpp build with Qwen4 support)"
+        default: "docker.io/vastai/llama-cpp:b12966-mix-e49c75f-cuda-13.2"
+      quants:
+        description: "Quants, space separated"
+        default: "UD-IQ4_XS UD-Q4_K_XL"
+      hf_repo:
+        description: "Hugging Face repo"
+        default: "unsloth/Qwen4-35B-A3B-GGUF"
+      revision:
+        description: "Hugging Face revision (branch or commit; pinned to a commit for the whole run)"
+        default: "main"
+      gzip_level:
+        description: "gzip level for model layers (GGUF barely compresses: 1 is fast, 0 stores)"
+        default: "1"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  TARGET: ghcr.io/${{ github.repository_owner }}/qwen4-image
+  IMAGE_SOURCE: https://github.com/${{ github.repository }}
+  REGISTRY_USER: ${{ github.actor }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      files: ${{ steps.plan.outputs.files }}
+      revision: ${{ steps.plan.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - id: plan
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ inputs.hf_repo }}
+          QUANTS: ${{ inputs.quants }}
+          REVISION: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          python3 - <<'EOF'
+          import json, os, subprocess
+          files, rev = {}, None
+          for q in os.environ["QUANTS"].split():
+              out = subprocess.run(["python3", "ocistream.py", "files", "--hf-repo", os.environ["HF_REPO"], "--quant", q,
+                                    "--revision", os.environ["REVISION"]], check=True, capture_output=True, text=True).stdout
+              for f in json.loads(out):
+                  rev = f["revision"]
+                  files.setdefault(f["sha256"], {"path": f["path"], "gb": round(f["size"] / 1e9, 1)})
+          for sha, f in files.items():
+              print(f"{f['path']}  {f['gb']} GB  {sha[:16]}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"files={json.dumps(list(files.values()))}\nrevision={rev}\n")
+          EOF
+
+  files:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        file: ${{ fromJSON(needs.plan.outputs.files) }}
+    name: "file ${{ matrix.file.path }} (${{ matrix.file.gb }} GB)"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Stream into the registry
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ inputs.hf_repo }}
+          FILE: ${{ matrix.file.path }}
+          REVISION: ${{ needs.plan.outputs.revision }}
+          LEVEL: ${{ inputs.gzip_level }}
+        run: |
+          for attempt in 1 2 3; do
+            python3 ocistream.py push-file --target "$TARGET" --hf-repo "$HF_REPO" --path "$FILE" \
+              --revision "$REVISION" --gzip-level "$LEVEL" && exit 0
+            echo "attempt $attempt failed; retrying the whole file"; sleep 30
+          done
+          exit 1
+
+  images:
+    needs: [plan, files]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Stitch the images
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ inputs.hf_repo }}
+          BASE: ${{ inputs.base }}
+          QUANTS: ${{ inputs.quants }}
+          REVISION: ${{ needs.plan.outputs.revision }}
+        run: |
+          set -euo pipefail
+          base_tag=${BASE##*:}; base_tag=${base_tag%%@*}
+          for q in $QUANTS; do
+            ql=$(echo "$q" | tr 'A-Z' 'a-z')
+            python3 ocistream.py stitch --target "$TARGET" --tag "${ql}-${base_tag},${ql}" --base "$BASE" \
+              --hf-repo "$HF_REPO" --quant "$q" --revision "$REVISION" | tee -a images.jsonl
+          done
+          echo '### Images' >> "$GITHUB_STEP_SUMMARY"
+          python3 -c 'import json; [print(f"- `{d[\"image\"]}:{d[\"tags\"][0]}` ({d[\"size_gb\"]} GB) {d[\"digest\"]}") for d in map(json.loads, open("images.jsonl"))]' >> "$GITHUB_STEP_SUMMARY"
