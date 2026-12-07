@@ -310,7 +310,9 @@ def target_registry(ref):
 
 
 def push_file(target, repo, f, level, dest_dir="/models"):
-    """Stream one HF file into a single-layer image tagged file-<sha16>. Returns (layer descriptor, diff_id)."""
+    """Stream one HF file into a single-layer image tagged file-<sha16>. Returns (layer descriptor, diff_id, stored
+    path). The layer is shared by content: a file identical in two quants is stored once, under the name of the quant
+    that pushed it first, so stitch adds a symlink for the other name."""
     reg = target_registry(target)
     tag = file_tag(f["sha256"])
     if reg.has_manifest(tag):
@@ -334,13 +336,14 @@ def push_file(target, repo, f, level, dest_dir="/models"):
     dt = time.time() - t0
     log(f"{f['path']}: done in {dt:.0f} s ({f['size'] / 1e6 / dt:.0f} MB/s), layer {size / 1e9:.2f} GB "
         f"({100 * size / max(raw.n, 1):.1f}% of the tar)")
-    return layer, diff_id
+    return layer, diff_id, dest
 
 
 def layer_of(reg, tag):
+    """(layer descriptor, diff_id, path stored in the layer) of a file-<sha16> image."""
     m, _ = reg.manifest(tag)
     cfg = json.loads(reg.req("GET", f"blobs/{m['config']['digest']}").body)
-    return m["layers"][0], cfg["rootfs"]["diff_ids"][0]
+    return m["layers"][0], cfg["rootfs"]["diff_ids"][0], (cfg["config"].get("Labels") or {}).get("qwen4.dest")
 
 
 def platform_manifest(reg, ref):
@@ -392,14 +395,18 @@ def patched_llama_sh(src, manifest):
     raise Fail("opt/supervisor-scripts/llama.sh not found in the base image")
 
 
-def small_layer(files):
-    """gzip(tar) of [(path, bytes, mode)] -> (bytes, diff_id)."""
+def small_layer(files, links=()):
+    """gzip(tar) of [(path, bytes, mode)] plus symlinks [(path, target)] -> (bytes, diff_id)."""
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as t:
         for path, data, mode in files:
             ti = tarfile.TarInfo(path)
             ti.size, ti.mode, ti.mtime = len(data), mode, 0
             t.addfile(ti, io.BytesIO(data))
+        for path, target in links:
+            ti = tarfile.TarInfo(path)
+            ti.type, ti.linkname, ti.mode, ti.mtime = tarfile.SYMTYPE, target, 0o777, 0
+            t.addfile(ti)
     raw = raw.getvalue()
     return gzip.compress(raw, 9, mtime=0), "sha256:" + hashlib.sha256(raw).hexdigest()
 
@@ -416,10 +423,24 @@ def stitch(a):
     for desc in bm["layers"]:
         copy_blob(src, dst, desc)
     new_layers, diff_ids, history = [], [], []
-    for f, (desc, diff) in zip(files, layers):
+    links = []
+    for f, (desc, diff, stored) in zip(files, layers):
+        want = f"/models/{os.path.basename(f['path'])}"
         new_layers.append(desc)
         diff_ids.append(diff)
-        history.append(f"qwen4-image: /models/{os.path.basename(f['path'])} ({f['sha256'][:16]})")
+        history.append(f"qwen4-image: {stored or want} ({f['sha256'][:16]})")
+        if stored and stored != want:
+            if os.path.dirname(stored) != os.path.dirname(want):
+                raise SystemExit(f"{f['path']}: shared layer stores it at {stored}, not next to {want}")
+            links.append((want.lstrip("/"), os.path.basename(stored)))
+    if links:
+        data, diff = small_layer([], links)
+        d, n = dst.put_blob(data)
+        new_layers.append({"mediaType": OCI_LAYER, "digest": d, "size": n})
+        diff_ids.append(diff)
+        history.append("qwen4-image: " + ", ".join(f"{p} -> {t}" for p, t in links)
+                       + " (shard identical to another quant's, stored once)")
+        log("symlinks for shared shards: " + ", ".join(f"{p} -> {t}" for p, t in links))
     if a.patch_llama_sh:
         text, mode = patched_llama_sh(src, bm)
         data, diff = small_layer([("opt/supervisor-scripts/llama.sh", text, mode)])
