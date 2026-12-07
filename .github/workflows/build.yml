@@ -23,7 +23,7 @@ on:
         description: "Hugging Face revision (branch or commit; pinned to a commit for the whole run)"
         default: "main"
       mmproj:
-        description: "Vision projector to bake in (empty = text only)"
+        description: "Vision projector for the extra <quant>-vision images (empty = text-only images only)"
         default: "mmproj-F16.gguf"
       gzip_level:
         description: "gzip level for model layers (GGUF barely compresses: 1 is fast, 0 stores)"
@@ -118,8 +118,14 @@ jobs:
           base_tag=${BASE##*:}; base_tag=${base_tag%%@*}
           for q in $QUANTS; do
             ql=$(echo "$q" | tr 'A-Z' 'a-z')
+            # text-only image: <quant>-<base tag>, <quant>
             python3 ocistream.py stitch --target "$TARGET" --tag "${ql}-${base_tag},${ql}" --base "$BASE" \
-              --hf-repo "$HF_REPO" --quant "$q" --revision "$REVISION" ${MMPROJ:+--mmproj "$MMPROJ"} | tee -a images.jsonl
+              --hf-repo "$HF_REPO" --quant "$q" --revision "$REVISION" | tee -a images.jsonl
+            # vision image (same layers + the projector, llama-server gets --mmproj): <quant>-vision-<base tag>, <quant>-vision
+            if [[ -n "$MMPROJ" ]]; then
+              python3 ocistream.py stitch --target "$TARGET" --tag "${ql}-vision-${base_tag},${ql}-vision" --base "$BASE" \
+                --hf-repo "$HF_REPO" --quant "$q" --revision "$REVISION" --mmproj "$MMPROJ" | tee -a images.jsonl
+            fi
           done
           echo '### Images' >> "$GITHUB_STEP_SUMMARY"
           python3 - >> "$GITHUB_STEP_SUMMARY" <<'EOF'
