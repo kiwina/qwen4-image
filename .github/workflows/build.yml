@@ -22,6 +22,9 @@ on:
       revision:
         description: "Hugging Face revision (branch or commit; pinned to a commit for the whole run)"
         default: "main"
+      mmproj:
+        description: "Vision projector to bake in (empty = text only)"
+        default: "mmproj-F16.gguf"
       gzip_level:
         description: "gzip level for model layers (GGUF barely compresses: 1 is fast, 0 stores)"
         default: "1"
@@ -49,6 +52,7 @@ jobs:
           HF_REPO: ${{ inputs.hf_repo }}
           QUANTS: ${{ inputs.quants }}
           REVISION: ${{ inputs.revision }}
+          MMPROJ: ${{ inputs.mmproj }}
         run: |
           set -euo pipefail
           python3 - <<'EOF'
@@ -56,7 +60,8 @@ jobs:
           files, rev = {}, None
           for q in os.environ["QUANTS"].split():
               out = subprocess.run(["python3", "ocistream.py", "files", "--hf-repo", os.environ["HF_REPO"], "--quant", q,
-                                    "--revision", os.environ["REVISION"]], check=True, capture_output=True, text=True).stdout
+                                    "--revision", os.environ["REVISION"]]
+                                   + (["--mmproj", os.environ["MMPROJ"]] if os.environ["MMPROJ"] else []), check=True, capture_output=True, text=True).stdout
               for f in json.loads(out):
                   rev = f["revision"]
                   files.setdefault(f["sha256"], {"path": f["path"], "gb": round(f["size"] / 1e9, 1)})
@@ -107,13 +112,14 @@ jobs:
           BASE: ${{ inputs.base }}
           QUANTS: ${{ inputs.quants }}
           REVISION: ${{ needs.plan.outputs.revision }}
+          MMPROJ: ${{ inputs.mmproj }}
         run: |
           set -euo pipefail
           base_tag=${BASE##*:}; base_tag=${base_tag%%@*}
           for q in $QUANTS; do
             ql=$(echo "$q" | tr 'A-Z' 'a-z')
             python3 ocistream.py stitch --target "$TARGET" --tag "${ql}-${base_tag},${ql}" --base "$BASE" \
-              --hf-repo "$HF_REPO" --quant "$q" --revision "$REVISION" | tee -a images.jsonl
+              --hf-repo "$HF_REPO" --quant "$q" --revision "$REVISION" ${MMPROJ:+--mmproj "$MMPROJ"} | tee -a images.jsonl
           done
           echo '### Images' >> "$GITHUB_STEP_SUMMARY"
           python3 - >> "$GITHUB_STEP_SUMMARY" <<'EOF'

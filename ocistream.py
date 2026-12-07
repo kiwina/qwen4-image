@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Build llama.cpp + model container images in a registry without ever storing the model on local disk.
 
-  ocistream.py files    --hf-repo R --quant Q [--revision C]               JSON list of the quant's GGUF files
+  ocistream.py files    --hf-repo R --quant Q [--revision C] [--mmproj F]  JSON list of the quant's GGUF files
+                                                                           (+ the vision projector F, e.g. mmproj-F16.gguf)
   ocistream.py push-file --target ghcr.io/o/n --hf-repo R --path P [--revision C]
         stream one GGUF from Hugging Face into a registry layer (tar, gzip) and tag it file-<sha16>; skipped when that
         tag exists. The file's sha256 is checked against Hugging Face's while streaming: no tag on mismatch.
   ocistream.py stitch   --target ghcr.io/o/n --tag T --base docker.io/vastai/llama-cpp:X --hf-repo R --quant Q
         image = base layers (copied registry to registry when missing) + the quant's file layers (pushed if missing)
-        + a small layer with llama.sh patched to start llama-server with -m $LLAMA_MODEL_PATH. Only manifests and
-        configs are written; no layer is downloaded or recompressed. --tag takes several tags: a,b,c
+        + a small layer with llama.sh patched to start llama-server with -m $LLAMA_MODEL_PATH (and --mmproj
+        $LLAMA_MMPROJ_PATH when the image has one: --mmproj F). Only manifests and configs are written; no layer is
+        downloaded or recompressed. --tag takes several tags: a,b,c
 
 Auth: REGISTRY_USER / REGISTRY_TOKEN for the target (ghcr: any user + a token with write:packages), HF_TOKEN for
 Hugging Face (optional for public repos). Standard library only.
@@ -189,7 +191,8 @@ def hf_revision(repo, revision):
         return json.load(resp)["sha"]
 
 
-def hf_files(repo, quant, revision, include=None):
+def hf_files(repo, quant, revision, include=None, mmproj=None):
+    """The quant's GGUF files (shards in order), then the vision projector `mmproj` (a file name in the repo) if given."""
     rev = hf_revision(repo, revision)
     r = urllib.request.Request(f"https://huggingface.co/api/models/{repo}/tree/{rev}?recursive=true",
                                headers=hf_headers())
@@ -202,6 +205,12 @@ def hf_files(repo, quant, revision, include=None):
                    key=lambda f: f["path"])
     if not files:
         raise Fail(f"no GGUF for quant {quant} in {repo}@{rev}")
+    if mmproj:
+        mm = [{"path": f["path"], "size": f["size"], "sha256": f["lfs"]["oid"], "revision": rev, "mmproj": True}
+              for f in tree if f.get("type") == "file" and f.get("lfs") and f["path"] == mmproj]
+        if not mm:
+            raise Fail(f"vision projector {mmproj} not in {repo}@{rev}")
+        files += mm
     return files
 
 
@@ -373,6 +382,7 @@ PATCH_TO = ('if [[ -n "${LLAMA_MODEL:-}${LLAMA_MODEL_PATH:-}" ]]; then',
             '# qwen4-image: a model baked into the image (LLAMA_MODEL_PATH) is loaded from disk, never downloaded\n'
             '  if [[ -n "${LLAMA_MODEL_PATH:-}" ]]; then model_arg=(-m "$LLAMA_MODEL_PATH"); '
             'else model_arg=(-hf "$LLAMA_MODEL"); fi\n'
+            '  if [[ -n "${LLAMA_MMPROJ_PATH:-}" ]]; then model_arg+=(--mmproj "$LLAMA_MMPROJ_PATH"); fi\n'
             '  pty llama-server "${model_arg[@]}" ${llama_args} 2>&1')
 
 
@@ -413,7 +423,7 @@ def small_layer(files, links=()):
 
 def stitch(a):
     dst = target_registry(a.target)
-    files = hf_files(a.hf_repo, a.quant, a.revision, a.include)
+    files = hf_files(a.hf_repo, a.quant, a.revision, a.include, a.mmproj)
     layers = [push_file(a.target, a.hf_repo, f, a.gzip_level) for f in files]
     src = Registry(a.base)
     bm, bdigest = platform_manifest(src, src.digest or src.tag)
@@ -449,11 +459,12 @@ def stitch(a):
         diff_ids.append(diff)
         history.append("qwen4-image: llama.sh starts llama-server with -m $LLAMA_MODEL_PATH when set")
     first = f"/models/{os.path.basename(files[0]['path'])}"
+    mm = next((f"/models/{os.path.basename(f['path'])}" for f in files if f.get("mmproj")), None)
     labels = {"org.opencontainers.image.source": os.environ.get("IMAGE_SOURCE", ""),
               "org.opencontainers.image.base.name": a.base, "org.opencontainers.image.base.digest": bdigest,
               "qwen4.hf": f"{a.hf_repo}@{files[0]['revision']}", "qwen4.quant": a.quant,
-              "qwen4.model_path": first}
-    env = [f"LLAMA_MODEL_PATH={first}", f"QWEN4_MODEL={a.hf_repo}:{a.quant}"]
+              "qwen4.model_path": first, **({"qwen4.mmproj_path": mm} if mm else {})}
+    env = [f"LLAMA_MODEL_PATH={first}", f"QWEN4_MODEL={a.hf_repo}:{a.quant}"] + ([f"LLAMA_MMPROJ_PATH={mm}"] if mm else [])
     cdig, csize = dst.put_blob(config_blob(diff_ids, labels, bcfg, env, history))
     base_layers = [{k: v for k, v in l.items() if k in ("mediaType", "digest", "size")} for l in bm["layers"]]
     manifest = {"schemaVersion": 2, "mediaType": OCI_MANIFEST,
@@ -475,6 +486,7 @@ def main():
     p = sub.add_parser("files")
     p.add_argument("--hf-repo", required=True); p.add_argument("--quant", required=True)
     p.add_argument("--revision", default="main"); p.add_argument("--include", help="regex the file path must match")
+    p.add_argument("--mmproj", help="vision projector file in the repo to add, e.g. mmproj-F16.gguf")
     p = sub.add_parser("push-file")
     p.add_argument("--target", required=True); p.add_argument("--hf-repo", required=True)
     p.add_argument("--path", required=True); p.add_argument("--revision", default="main")
@@ -484,11 +496,12 @@ def main():
         p.add_argument(k, required=True)
     p.add_argument("--revision", default="main"); p.add_argument("--gzip-level", default="1")
     p.add_argument("--include", help="regex the file path must match")
+    p.add_argument("--mmproj", help="vision projector file in the repo to bake in, e.g. mmproj-F16.gguf")
     p.add_argument("--no-patch-llama-sh", dest="patch_llama_sh", action="store_false")
     a = ap.parse_args()
     try:
         if a.cmd == "files":
-            fs = hf_files(a.hf_repo, a.quant, a.revision, a.include)
+            fs = hf_files(a.hf_repo, a.quant, a.revision, a.include, a.mmproj)
             print(json.dumps(fs))
         elif a.cmd == "push-file":
             rev = hf_revision(a.hf_repo, a.revision)
