@@ -116,4 +116,8 @@ jobs:
               --hf-repo "$HF_REPO" --quant "$q" --revision "$REVISION" | tee -a images.jsonl
           done
           echo '### Images' >> "$GITHUB_STEP_SUMMARY"
-          python3 -c 'import json; [print(f"- `{d[\"image\"]}:{d[\"tags\"][0]}` ({d[\"size_gb\"]} GB) {d[\"digest\"]}") for d in map(json.loads, open("images.jsonl"))]' >> "$GITHUB_STEP_SUMMARY"
+          python3 - >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import json
+          for d in map(json.loads, open("images.jsonl")):
+              print(f"- `{d['image']}:{d['tags'][0]}` ({d['size_gb']} GB) {d['digest']}")
+          EOF
