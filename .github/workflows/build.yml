@@ -116,14 +116,15 @@ jobs:
         run: |
           set -euo pipefail
           base_tag=${BASE##*:}; base_tag=${base_tag%%@*}
+          rev=${GITHUB_SHA::7}   # immutable tag per build: a host that cached an older build under a reused tag can't start it
           for q in $QUANTS; do
             ql=$(echo "$q" | tr 'A-Z' 'a-z')
-            # text-only image: <quant>-<base tag>, <quant>
-            python3 ocistream.py stitch --target "$TARGET" --tag "${ql}-${base_tag},${ql}" --base "$BASE" \
+            # text-only image: <quant>-<base tag>-<commit> (immutable), <quant>-<base tag>, <quant>
+            python3 ocistream.py stitch --target "$TARGET" --tag "${ql}-${base_tag}-${rev},${ql}-${base_tag},${ql}" --base "$BASE" \
               --hf-repo "$HF_REPO" --quant "$q" --revision "$REVISION" | tee -a images.jsonl
-            # vision image (same layers + the projector, llama-server gets --mmproj): <quant>-vision-<base tag>, <quant>-vision
+            # vision image (same layers + the projector, llama-server gets --mmproj): <quant>-vision-<base tag>-<commit>, ...
             if [[ -n "$MMPROJ" ]]; then
-              python3 ocistream.py stitch --target "$TARGET" --tag "${ql}-vision-${base_tag},${ql}-vision" --base "$BASE" \
+              python3 ocistream.py stitch --target "$TARGET" --tag "${ql}-vision-${base_tag}-${rev},${ql}-vision-${base_tag},${ql}-vision" --base "$BASE" \
                 --hf-repo "$HF_REPO" --quant "$q" --revision "$REVISION" --mmproj "$MMPROJ" | tee -a images.jsonl
             fi
           done
